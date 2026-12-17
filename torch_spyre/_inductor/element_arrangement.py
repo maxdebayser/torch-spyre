@@ -418,10 +418,16 @@ def _staggered_stick_reductions(op, stls: dict[str, SpyreTensorLayout]) -> set[s
 
     A matmul is not one of these: whether its staggered operand needs a shuffle
     depends on whether it is x or y, for every K, not on masking.
+
+    Nor is a reduction whose operands' padding holds its identity
+    (``padding_needs_no_mask``, set by ``track_padding_value``): it needs no
+    mask, so codegen lets it read the whole write groups instead.
     """
     from .padding import stick_reduction_reads_padding
 
     if not isinstance(op.data, Reduction) or op.data.reduction_type == BATCH_MATMUL_OP:
+        return set()
+    if getattr(op, "padding_needs_no_mask", False):
         return set()
     (out_dep,) = op.get_read_writes().writes
     names = set()

@@ -72,6 +72,7 @@ _EXPECTED_OP_SPEC_SCHEMA = {
     "node_output_ranges": "tuple[Expr, ...] | None",
     "completed_producer_cores": "tuple[int, ...]",
     "completed_reduction_positions": "tuple[int, ...]",
+    "padding_needs_no_mask": "bool",
     "debug_handle": "DebugHandle | None",
 }
 _EXPECTED_TENSOR_ARG_SCHEMA = {
@@ -299,6 +300,8 @@ def _canonical_spec(spec: object) -> object:
             result["completed_reduction_positions"] = _canonical_value(
                 spec.completed_reduction_positions
             )
+        if spec.padding_needs_no_mask:
+            result["padding_needs_no_mask"] = True
         return result
     if isinstance(spec, LoopSpec):
         result = {
