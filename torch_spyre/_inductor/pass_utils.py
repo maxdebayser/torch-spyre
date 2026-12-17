@@ -134,6 +134,10 @@ _SPYRE_METADATA_ATTRS = (
     # insert_restickify) redirect reads by rebuilding the op, which must keep
     # the mask.
     "input_mask_values",
+    # Set by track_padding_value on a reduction whose operands' padding holds
+    # its identity; read by insert_ea_shuffle and codegen
+    # (_staggered_stick_reductions, _check_staggered_reduction_reads_live_elements).
+    "padding_needs_no_mask",
     # One immutable record shared by a for_each_tile carry's persistent
     # storage and its in-loop update operation.
     "_loop_carry_record",

@@ -456,6 +456,10 @@ class OpSpec:
     # core. The core at the last position of its group is the one finishing core
     # of the group, so validation can prove ``completed_producer_cores``.
     completed_reduction_positions: tuple[int, ...] = ()
+    # A reduction whose operands' padding holds its identity
+    # (track_padding_value), so it may read a staggered operand's whole
+    # write groups unmasked.
+    padding_needs_no_mask: bool = False
 
 
 # --- Module-level constant tensor cache --------------------------------------

@@ -2107,6 +2107,49 @@ class TestEAShuffle:
             tol=self._STICK_REDUCTION_TOL.get(program),
         )
 
+    @_FP16
+    @pytest.mark.parametrize(
+        "ea", [EA.DL16_TO_FP32, EA.FP32_TO_DL16], ids=["dl16_to_fp32", "fp32_to_dl16"]
+    )
+    @pytest.mark.parametrize("width", _STICK_REDUCTION_WIDTHS)
+    @pytest.mark.parametrize("program", ["sum", "mul_sum"])
+    def test_zero_padded_stick_reduction_not_shuffled(self, program, width, ea, fp16):
+        """A sum of a staggered value whose padding is proven 0 reads it unshuffled.
+
+        The host-to-device copy records zero padding, which the padding analysis
+        trusts here, and the cast and the product keep it 0, so the sum needs no
+        mask and reads whole write groups in any order. A downcast whose FP32 input
+        ends inside a stick pair (an odd number of sticks: 32, 69, 96) reads a
+        stick nothing writes, so its padding is unknown and it is still shuffled
+        where masking misses the live lanes. 65 and 130 have an odd number too,
+        but masking selects their live lanes.
+        """
+        from torch._inductor.ir import Reduction
+        from torch_spyre._inductor import element_arrangement, padding
+
+        shuffled = []
+        mark = element_arrangement._mark_mismatched_ea
+
+        def spy(graph):
+            marked = mark(graph)
+            shuffled.extend(op for op, _ in marked if isinstance(op.data, Reduction))
+            return marked
+
+        reduce = self.STICK_REDUCTIONS[program]
+        with (
+            mock.patch.object(padding, "_TRUST_RECORDED_PADDING", True),
+            mock.patch.object(element_arrangement, "_mark_mismatched_ea", spy),
+        ):
+            self._check(
+                self._cast_then(lambda x, y: reduce(x)),
+                (4, width),
+                fp16,
+                ea,
+                reset_dynamo=True,
+            )
+        expect_shuffle = ea == EA.FP32_TO_DL16 and width in (32, 69, 96)
+        assert bool(shuffled) == expect_shuffle, shuffled
+
     SCAN_PROGRAMS = {
         "scan": lambda x, y: torch.ops.spyre.non_zero_pos_to_idx(
             x.to(y.dtype), 0, -1.0

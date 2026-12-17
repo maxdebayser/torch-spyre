@@ -2289,7 +2289,7 @@ class DomainRangeTracer(DomainRangeSolver):
 
     def run_node(self, op: Operation) -> PaddingDecision:
         self.start_op(op)
-        padded = is_padded(self.graph, op)
+        padded = _holds_padding(self.graph, op)
 
         input_buffers, any_input_padded = self.handle_operands(op, padded)
 
@@ -2375,6 +2375,7 @@ class DomainRangeTracer(DomainRangeSolver):
         reads = op.get_read_writes().reads
         input_buffers = dict[str, Buffer]()
         any_input_padded = False
+        group_elems = _staggered_write_group(self.graph, op)
         for dep in reads:
             buf = self.graph.get_buffer(dep.name)
             while isinstance(buf, MutableBox):
@@ -2384,7 +2385,9 @@ class DomainRangeTracer(DomainRangeSolver):
                 # collective) holds no tensor data, so it has no padding.
                 continue
             stl = _get_stl(self.graph, buf)
-            buf_is_padded = is_padded(self.graph, buf) if stl is not None else False
+            buf_is_padded = (
+                _holds_padding(self.graph, buf) if stl is not None else False
+            )
             if isinstance(buf, InputBuffer):
                 if dep.name not in self.buffer_range:
                     if is_spyre_layout(buf.layout):
@@ -2428,6 +2431,16 @@ class DomainRangeTracer(DomainRangeSolver):
                 self.buffer_range[dep.name] is EmptySet
             )
             if padded and reads_valid_into_padding:
+                self.current_reads[dep.name] = self.current_reads[dep.name].union(
+                    _user_values()
+                )
+                buf_is_padded = True
+            if group_elems is not None and _reads_unwritten_group_sticks(
+                buf, dep, group_elems
+            ):
+                # insert_staggered_ea_padding (which runs later) grows this
+                # operand to whole write groups, and nothing writes the sticks
+                # it adds, so the op's padding lanes read unknown memory.
                 self.current_reads[dep.name] = self.current_reads[dep.name].union(
                     _user_values()
                 )
@@ -2950,6 +2963,101 @@ def is_padded(graph: GraphLowering, node: IRNode | Layout | SpyreTensorLayout) -
     return total_valid_elems < total_size
 
 
+def _holds_padding(graph: GraphLowering, node: IRNode) -> bool:
+    """Whether ``node`` has padding lanes, the ones a write group adds included.
+
+    A staggered buffer is written in whole write groups (``write_group_elems``),
+    but ``insert_staggered_ea_padding`` grows it to them only after
+    ``track_padding_value`` runs. Until then a ``DL16_TO_FP32`` value of 32 FP32
+    elements looks like one full stick, though its group is an FP16 stick whose
+    other 32 lanes hold the FP16 source's padding.
+    """
+    if is_padded(graph, node):
+        return True
+    if not isinstance(node, ComputedBuffer):
+        return False
+    layout = node.maybe_get_layout()
+    if not isinstance(layout, FixedTiledLayout):
+        return False
+    stl = layout.device_layout
+    if stl.element_arrangement not in STAGGERED_EAS:
+        return False
+    group_elems = write_group_elems((stl.element_arrangement,), (stl.device_size[-1],))
+    return write_group_shortfall(node, layout, group_elems) is not None
+
+
+def _staggered_write_group(graph: GraphLowering, op: Operation) -> int | None:
+    """Elements of ``op``'s write group, or None if it moves single sticks.
+
+    Like ``insert_staggered_ea_padding``: an op touching a staggered arrangement,
+    or whose operands differ in elements per stick, moves whole write groups.
+    """
+    if not isinstance(op, ComputedBuffer):
+        return None
+    eas, eps = set(), set()
+    for dep in (_write_dep(op), *op.get_read_writes().reads):
+        if not isinstance(dep, MemoryDep):
+            continue
+        buf = graph.try_get_buffer(dep.name)
+        stl = _get_stl(graph, buf) if buf is not None else None
+        if stl is None:
+            continue
+        eas.add(stl.element_arrangement)
+        eps.add(stl.device_size[-1])
+    if not eps or (not (eas & STAGGERED_EAS) and len(eps) == 1):
+        return None
+    return write_group_elems(eas, eps)
+
+
+def _reads_unwritten_group_sticks(buf: IRNode, dep, group_elems: int) -> bool:
+    """Whether a write group of ``group_elems`` reads sticks of ``buf`` nothing writes.
+
+    A STANDARD operand with fewer elements per stick than the group, e.g. the
+    FP32 input of a downcast to FP16, is read in whole groups: 3 FP32 sticks are
+    read as 2 pairs. ``insert_staggered_ea_padding`` (which runs later) grows the
+    allocation to the 4th stick, in place or on a clone of a graph input, so the
+    read stays in bounds. But the producer, or the clone, writes only the live
+    sticks, so the added one holds leftover memory. A staggered operand is
+    written in whole groups by its producer, so it is not one of these.
+    """
+    if not isinstance(dep, MemoryDep):
+        return False
+    layout = buf.maybe_get_layout() if isinstance(buf, IRNode) else None
+    if not isinstance(layout, FixedTiledLayout):
+        return False
+    stl = layout.device_layout
+    eps = stl.device_size[-1]
+    if stl.element_arrangement in STAGGERED_EAS or eps >= group_elems:
+        return False
+    num_sticks_dim = _num_sticks_dim(layout, dep)
+    if num_sticks_dim is None:
+        # No dim to count the sticks on: assume the group reads past them.
+        return True
+    return stl.device_size[num_sticks_dim] % ceildiv(group_elems, eps) != 0
+
+
+# Reductions whose result a padding lane holding the identity leaves unchanged,
+# so their padding needs no mask when the trace proves it holds the identity.
+_IDENTITY_REDUCTIONS = frozenset({"sum", "max", "min"})
+
+
+def _reduction_needs_no_mask(op: Operation, decision: PaddingDecision) -> bool:
+    """Whether ``op`` is a reduction whose operands' padding holds its identity.
+
+    Such a reduction may read every padding lane, whatever their order in the
+    stick, so a staggered operand needs no shuffle to STANDARD
+    (``_staggered_stick_reductions`` in element_arrangement) and codegen rounds
+    its stick var up to whole write groups instead of refusing it.
+    """
+    return (
+        isinstance(op, ComputedBuffer)
+        and isinstance(op.data, Reduction)
+        and op.data.reduction_type in _IDENTITY_REDUCTIONS
+        and not decision.do_mask
+        and not decision.do_overwrite
+    )
+
+
 def _host_numel(node: IRNode | Layout) -> int | None:
     size = node.size if isinstance(node, Layout) else node.get_size()
     numel = sympy_product(size)
@@ -3034,6 +3142,8 @@ def track_padding_value(graph: GraphLowering) -> None:
     with V.set_ops_handler(SetDtypeTracer(tracer)):
         for op in list(operations):
             decision = tracer.run_node(op)
+            if _reduction_needs_no_mask(op, decision):
+                op.padding_needs_no_mask = True
             if decision.do_mask:
                 if decision.output_padding is not None:
                     # Set the propagated output padding. Any dtype and element

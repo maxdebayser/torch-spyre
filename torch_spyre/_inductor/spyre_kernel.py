@@ -1563,6 +1563,9 @@ class SpyreKernel(Kernel[CSEVariable]):
                 else ()
             ),
             debug_handle=debug_handle,
+            padding_needs_no_mask=getattr(
+                self.current_node.node, "padding_needs_no_mask", False
+            ),
         )
         # Finish the operation here, while its inputs and its node are live.
         # Every indirect symbol it can reference was bound by its own loads,
@@ -2618,10 +2621,14 @@ def _check_staggered_reduction_reads_live_elements(op_spec: OpSpec) -> None:
     of 64, and the backend masks one tail interval, so only an extent within 4 of a
     multiple of 64 leaves the padding at the end (``stick_reduction_reads_padding``).
     ``insert_ea_shuffle`` shuffles any other operand to STANDARD first, so this
-    catches only a reduction it does not recognize.
+    catches only a reduction it does not recognize, or one whose padding holds
+    its identity (``padding_needs_no_mask``). That one needs no mask, so its
+    stick var is rounded up to whole write groups instead, as the live lanes of
+    the last group are spread over all of its sticks.
     """
     if not op_spec.is_reduction:
         return
+    rounded_stick_vars = set()
     output_vars = set().union(
         *(coord.free_symbols for coord in op_spec.args[-1].device_coordinates)
     )
@@ -2641,6 +2648,9 @@ def _check_staggered_reduction_reads_live_elements(op_spec: OpSpec) -> None:
         if extent.is_Integer and stick_reduction_reads_padding(
             arg.element_arrangement, arg.device_size[-1], int(extent)
         ):
+            if op_spec.padding_needs_no_mask:
+                rounded_stick_vars.add(stick_var)
+                continue
             group_elems = write_group_elems(
                 {arg.element_arrangement}, [arg.device_size[-1]]
             )
@@ -2650,6 +2660,8 @@ def _check_staggered_reduction_reads_live_elements(op_spec: OpSpec) -> None:
                 f"{arg.element_arrangement.name} input, which holds them in "
                 f"groups of {group_elems}"
             )
+    if rounded_stick_vars:
+        _adjust_for_staggered_ea(op_spec, rounded_stick_vars)
 
 
 def _arg_eps(arg: TensorArg) -> int:
@@ -2708,7 +2720,7 @@ def _add_size1_stick_var(op_spec: OpSpec, max_eps: int) -> None:
         arg.device_coordinates = [*arg.device_coordinates[:-1], stick_var]
 
 
-def _adjust_for_staggered_ea(op_spec: OpSpec) -> None:
+def _adjust_for_staggered_ea(op_spec: OpSpec, stick_vars=None) -> None:
     """Make an op with a staggered arrangement iterate whole sticks.
 
     ``insert_staggered_ea_padding`` pads such an op's buffers to whole write
@@ -2725,6 +2737,10 @@ def _adjust_for_staggered_ea(op_spec: OpSpec) -> None:
     on that dim, so its core mapping no longer matches the cores its LX operands
     were placed on, and kernel preparation moves those operands to HBM and
     prepares the kernels again.
+
+    ``stick_vars``, when given, limits the rounding to those stick vars: a
+    reduction rounds only the stick of the staggered input it reduces, not its
+    output's.
     """
     max_eps = write_group_elems(
         {arg.element_arrangement for arg in op_spec.args},
@@ -2742,6 +2758,8 @@ def _adjust_for_staggered_ea(op_spec: OpSpec) -> None:
         # The stick-expression check upstream admits only one stick var.
         assert len(stick_coord.free_symbols) == 1, stick_coord
         (stick_var,) = stick_coord.free_symbols
+        if stick_vars is not None and stick_var not in stick_vars:
+            continue
         # Round the stick var's extent up to whole write groups, e.g. 96 -> 128 for
         # an FP32 <-> FP16 typecast.
         if stick_var in op_spec.iteration_space and stick_var not in rounded_stick_vars:
